@@ -60,7 +60,7 @@ class PollPad(QLabel):
 class App(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FREE FIRE AI OPTIMIZER"); self.resize(1100, 760)
+        self.setWindowTitle("FREE FIRE AI OPTIMIZER"); self.resize(1000, 650)
         self.hw, self.apps, self.cfgs, self.state, self.temp, self.frames = {}, {}, [], {}, {}, []
         self.pool, self.job, self.tjob = ThreadPoolExecutor(2), None, None
         tabs = QTabWidget(); self.setCentralWidget(tabs)
@@ -79,7 +79,9 @@ class App(QMainWindow):
         self.dpi = QSpinBox(); self.dpi.setRange(100, 26000); self.dpi.setValue(800)
         self.dpi.valueChanged.connect(self.refresh)
         tabs.addTab(page(self.mouse, row(QLabel("Your mouse DPI (manual, from its software or manual)"),
-                                         self.dpi), PollPad()), "Mouse")
+                                         self.dpi),
+                         row(button("Disable mouse acceleration (6/11)", self.fix_mouse),
+                             button("Restore mouse backup", self.undo_mouse)), PollPad()), "Mouse")
 
         # Emulator
         self.pick = QComboBox(); self.pick.currentIndexChanged.connect(self.show_cfg)
@@ -91,11 +93,18 @@ class App(QMainWindow):
         # Sensitivity
         self.scale = QComboBox(); self.scale.addItems(["200", "100"])
         self.scale.currentIndexChanged.connect(self.refresh)
-        self.sens = table(["Setting", "Start at", "Why"])
+        self.sens = table(["Setting", "Current", "Suggested", "Why"])
+        self.cur = {}
+        box = QGroupBox("Your current settings (enter them; 0 = not entered)"); grid = QGridLayout(box)
+        for i, n in enumerate(list(engine.SCOPES) + ["Emulator X", "Emulator Y"]):
+            s = QDoubleSpinBox(); s.setRange(0, 1000)
+            s.setDecimals(2 if n.startswith("Emulator") else 0)
+            s.valueChanged.connect(self.refresh); self.cur[n] = s
+            grid.addWidget(QLabel(n), i // 4, i % 4 * 2); grid.addWidget(s, i // 4, i % 4 * 2 + 1)
         self.scope = QComboBox(); self.scope.addItems(list(engine.SCOPES))
         self.fb = QComboBox(); self.fb.addItems(list(engine.FEEDBACK))
         self.name = QComboBox(); self.name.setEditable(True)
-        tabs.addTab(page(row(QLabel("In-game slider maximum"), self.scale), self.sens,
+        tabs.addTab(page(row(QLabel("In-game slider maximum"), self.scale), box, self.sens,
             QLabel("Test in Training Grounds for a few minutes, then report one problem:"),
             row(self.scope, self.fb, button("Adjust", self.feedback)),
             row(self.name, button("Save profile", self.save), button("Load profile", self.load))),
@@ -153,7 +162,10 @@ class App(QMainWindow):
                 ("Max clock (MHz)", c.get("MaxClockSpeed", na)),
                 ("RAM total / free (GB)", f"{h['ram_total']:.1f} / {h['ram_free']:.1f}"),
                 ("Windows", f"{o.get('Caption', na)} {o.get('Version', '')} {o.get('OSArchitecture', '')}")]
+        for r in h.get("ram") or []:
+            rows.append(("RAM module speed (MHz)", r.get("ConfiguredClockSpeed") or r.get("Speed") or na))
         for g in h.get("gpu") or []:
+            rows.append(("Display", f"{g.get('res', na)} at {g.get('hz') or na} Hz"))
             vram = f"{g['vram'] / 2**30:.1f} GB" if g.get("vram") else na
             rows.append(("GPU", f"{g['name']} | VRAM {vram} | driver {g['driver']}"))
         for d in h.get("disks") or []:
@@ -178,8 +190,16 @@ class App(QMainWindow):
                  ("Enhance pointer precision", "On" if m["accel"] else "Off", "Detected"),
                  ("Raw Input mice", m["raw_mice"], "Detected (emulator use of it is not)"),
                  ("In-game / emulator sensitivity", "Not readable", "Enter into your emulator manually")]
+        rows += [(k, v, "Registry") for k, v in detect.mouse_registry().items()]
         fill(self.mouse, rows)
-        fill(self.sens, engine.sensitivity(m, self.state, int(self.scale.currentText())))
+        def current(name):
+            if name == "Mouse DPI": return m["dpi"]
+            if name == "Windows pointer":
+                return f"{m['speed']}, precision {'on' if m['accel'] else 'off'}"
+            v = self.cur[name].value()
+            return f"{v:g}" if v else "not entered"
+        fill(self.sens, [(n, current(n), v, why) for n, v, why in
+                         engine.sensitivity(m, self.state, int(self.scale.currentText()))])
         fill(self.perf, engine.performance(self.hw, m)[0])
         self.notes.setPlainText("\n".join("• " + n for n in engine.bottlenecks(self.hw, self.temp)))
 
@@ -197,7 +217,8 @@ class App(QMainWindow):
         name = self.name.currentText().strip()
         if not name: return
         data = json.loads(PROFILES.read_text("utf-8")) if PROFILES.exists() else {}
-        data[name] = {"dpi": self.dpi.value(), "scale": self.scale.currentText(), "state": self.state}
+        data[name] = {"dpi": self.dpi.value(), "scale": self.scale.currentText(), "state": self.state,
+                      "current": {k: s.value() for k, s in self.cur.items()}}
         PROFILES.write_text(json.dumps(data, indent=2), "utf-8")
         if self.name.findText(name) < 0: self.name.addItem(name)
         self.statusBar().showMessage("Profile saved")
@@ -207,7 +228,24 @@ class App(QMainWindow):
         p = data.get(self.name.currentText())
         if p:
             self.state = p["state"]; self.dpi.setValue(p["dpi"])
+            for k, v in p.get("current", {}).items(): self.cur[k].setValue(v)
             self.scale.setCurrentText(p["scale"]); self.refresh()
+
+    def fix_mouse(self):
+        if QMessageBox.question(self, "Confirm", "Back up, then set pointer speed to 10 "
+                                "and turn pointer precision off?") != QMessageBox.Yes: return
+        try:
+            b = detect.backup_mouse(); detect.set_mouse(10, [0, 0, 0]); self.refresh()
+            QMessageBox.information(self, "Done", f"Backup saved: {b}")
+        except (OSError, RuntimeError) as e:
+            QMessageBox.warning(self, "Not applied", str(e))
+
+    def undo_mouse(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Mouse backup", str(detect.DATA / "backups"), "mouse-*.json")
+        if not f: return
+        try: detect.restore_mouse(f); self.refresh()
+        except (OSError, RuntimeError, ValueError, KeyError) as e:
+            QMessageBox.warning(self, "Not restored", str(e))
 
     def apply(self):
         i = self.pick.currentIndex()

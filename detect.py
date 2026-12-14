@@ -24,9 +24,10 @@ Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11
  ForEach-Object { if($_.'HardwareInformation.qwMemorySize'){$vram[$_.DriverDesc]=$_.'HardwareInformation.qwMemorySize'} }
 @{
  cpu=Get-CimInstance Win32_Processor | Select-Object -First 1 Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed,VirtualizationFirmwareEnabled
- gpu=@(Get-CimInstance Win32_VideoController | ForEach-Object {@{name=$_.Name;driver=$_.DriverVersion;hz=$_.CurrentRefreshRate;vram=$vram[$_.Name]}})
+ gpu=@(Get-CimInstance Win32_VideoController | ForEach-Object {@{res="$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)";name=$_.Name;driver=$_.DriverVersion;hz=$_.CurrentRefreshRate;vram=$vram[$_.Name]}})
  os=Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
  hv=(Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+ ram=@(Get-CimInstance Win32_PhysicalMemory | Select-Object Speed,ConfiguredClockSpeed)
  disks=@(Get-PhysicalDisk | ForEach-Object {@{name=$_.FriendlyName;type="$($_.MediaType)"}})
  mice=@(Get-CimInstance Win32_PointingDevice | Select-Object Name,Manufacturer,PNPDeviceID)
  lhm=@(Get-CimInstance -Namespace root/LibreHardwareMonitor -ClassName Sensor | Where-Object SensorType -eq 'Temperature' | Select-Object Name,Value,Parent)
@@ -71,6 +72,38 @@ def mouse_windows():
     u.GetRawInputDeviceList(devs, ctypes.byref(count), ctypes.sizeof(Dev))
     return {"speed": speed.value, "accel": bool(accel[2]),
             "raw_mice": sum(d.type == 0 for d in devs)}
+
+MOUSE_KEYS = ("MouseSensitivity", "MouseSpeed", "MouseThreshold1", "MouseThreshold2",
+              "SmoothMouseXCurve", "SmoothMouseYCurve")
+
+def mouse_registry():
+    out = {}
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Mouse") as key:
+        for name in MOUSE_KEYS:
+            try:
+                v = winreg.QueryValueEx(key, name)[0]
+                out[name] = v.hex() if isinstance(v, bytes) else v
+            except OSError:
+                out[name] = "not available"
+    return out
+
+def set_mouse(speed, thresholds):
+    """Writes through the Windows API (persisted and applied immediately)."""
+    u = ctypes.windll.user32
+    ok1 = u.SystemParametersInfoW(0x04, 0, (ctypes.c_int * 3)(*thresholds), 3)
+    ok2 = u.SystemParametersInfoW(0x71, 0, ctypes.c_void_p(speed), 3)
+    if not (ok1 and ok2):
+        raise RuntimeError("Windows refused the mouse change.")
+
+def backup_mouse():
+    path = DATA / "backups" / f"mouse-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.write_text(json.dumps(mouse_registry(), indent=2), "utf-8")
+    return path
+
+def restore_mouse(path):
+    r = json.loads(Path(path).read_text("utf-8"))
+    set_mouse(int(r["MouseSensitivity"]),
+              [int(r[k]) for k in ("MouseThreshold1", "MouseThreshold2", "MouseSpeed")])
 
 def installed():
     found = {}
