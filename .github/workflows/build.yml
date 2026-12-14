@@ -1,0 +1,16 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install PySide6 psutil pyinstaller
+      - run: pyinstaller --onefile --windowed --name FreeFireOptimizer app.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FreeFireOptimizer
+          path: dist/FreeFireOptimizer.exe
